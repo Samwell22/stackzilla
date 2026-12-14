@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>STACKZILLA Audio Lab (Fase 3)</title>
+<style>
+  body{margin:0;background:#17102a;color:#fff3d6;font-family:Arial,sans-serif;padding:20px}
+  .wrap{max-width:980px;margin:auto}
+  h1{margin:0 0 4px;font-size:30px;letter-spacing:.5px}
+  .sub{color:#cbb8e8;margin:0 0 18px}
+  .panel{background:#241840;border:2px solid #3a2456;border-radius:16px;padding:16px;margin-bottom:14px}
+  button{background:#2a1830;color:#fff3d6;border:2px solid #f0b429;border-radius:12px;
+    padding:12px 16px;font-weight:900;cursor:pointer;font-size:15px}
+  button:hover{background:#3a2456}
+  button.on{background:#f0b429;color:#1e1633}
+  button.big{background:#16c75a;border-color:#16c75a;color:#fff;font-size:19px;padding:16px 26px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  label{font-weight:700;color:#cbb8e8}
+  input[type=range]{width:190px;accent-color:#f0b429}
+  canvas{width:100%;height:150px;background:#120b22;border-radius:12px;display:block}
+  .peak{font-weight:900;color:#7be382}
+  .note{color:#cbb8e8;font-size:14px;line-height:1.5}
+</style></head><body><div class="wrap">
+<h1>STACKZILLA — Audio Lab (Fase 3)</h1>
+<p class="sub">WebAudio murni, 5 instrumen inti, BGM adaptif 4 mode, 10 SFX berlapis. Klik START lalu uji tiap bunyi.</p>
+
+<div class="panel"><div class="row">
+  <button id="btnStart" class="big">START AUDIO</button>
+  <button id="btnMute">MUTE</button>
+  <label>BGM Volume <input id="volBgm" type="range" min="0" max="100" value="62"></label>
+  <label>SFX Volume <input id="volSfx" type="range" min="0" max="100" value="85"></label>
+  <span class="peak" id="peak">PEAK -inf dB</span>
+</div></div>
+
+<div class="panel">
+  <canvas id="viz" width="920" height="150"></canvas>
+</div>
+
+<div class="panel"><div class="row" id="modes">
+  <label>Mode BGM:</label>
+  <button data-mode="normal" class="on">NORMAL</button>
+  <button data-mode="elite">ELITE</button>
+  <button data-mode="boss">BOSS / HANGRY</button>
+  <button data-mode="lethal">LETHAL</button>
+</div></div>
+
+<div class="panel"><div class="grid" id="sfxGrid"></div>
+  <div class="row" style="margin-top:12px">
+    <button id="btnChain" style="background:#b45cff;border-color:#b45cff;color:#fff">Mainkan Chain 6 Step</button>
+    <button id="btnServe" style="background:#e3262f;border-color:#e3262f;color:#fff">Simulasi Urutan SERVE! Penuh</button>
+  </div>
+</div>
+
+<p class="note">Urutan SERVE penuh: 4× cardPlay naik nada mengikuti height, recipe, 5× chainStep,
+serveImpact lethal, lalu koVictory. Chain 6 step menaikkan nada pop tiap langkah seperti skor Balatro.</p>
+</div>
+<script>
+'use strict';
+/* ============================================================
+   STACKZILLA AudioEngine — modular, copy-paste utuh ke index.html
+   5 instrumen inti, master compressor, slapback delay 95ms,
+   BGM adaptif lookahead scheduler, 10 SFX berlapis.
+   ============================================================ */
+const AudioEngine = (() => {
+  let ctx=null, master=null, comp=null, analyser=null;
+  let bgmBus=null, sfxBus=null, delaySend=null, noiseBuf=null;
+  let muted=false, started=false;
+  let bgmVol=0.62, sfxVol=0.85;
+  let mode='normal';           // normal | elite | boss | lethal
+  let schedTimer=null, nextNoteTime=0, step16=0, barCount=0;
+
+  const CHORDS=[ // Am7 Fmaj7 Cmaj7 G6 : root, chord tones (Hz via midi)
+    {root:45,tones:[57,60,64,67]},
+    {root:41,tones:[53,57,60,64]},
+    {root:48,tones:[55,60,64,67]},
+    {root:43,tones:[55,59,62,64]},
+  ];
+  const PENTA=[69,72,74,76,79,81,84,86,88,91,93,96]; // A minor pentatonic-ish, bright
+  const mf=m=>440*Math.pow(2,(m-69)/12);
+  const bpm=()=>mode==='boss'?132:118;
+
+  function init(){
+    if(ctx)return true;
+    const AC=window.AudioContext||window.webkitAudioContext;
+    if(!AC)return false;
+    ctx=new AC();
+    comp=ctx.createDynamicsCompressor();
+    comp.threshold.value=-14;comp.ratio.value=4;
+    comp.attack.value=0.005;comp.release.value=0.12;comp.knee.value=18;
+    master=ctx.createGain();master.gain.value=0.9;
+    analyser=ctx.createAnalyser();analyser.fftSize=2048;
+    comp.connect(master);master.connect(analyser);analyser.connect(ctx.destination);
+    bgmBus=ctx.createGain();bgmBus.gain.value=bgmVol;bgmBus.connect(comp);
+    sfxBus=ctx.createGain();sfxBus.gain.value=sfxVol;sfxBus.connect(comp);
+    /* slapback delay bus: 95ms, feedback .18, lowpass 2600 */
+    const delay=ctx.createDelay(0.5);delay.delayTime.value=0.095;
+    const fb=ctx.createGain();fb.gain.value=0.18;
+    const dlp=ctx.createBiquadFilter();dlp.type='lowpass';dlp.frequency.value=2600;
+    const wet=ctx.createGain();wet.gain.value=0.5;
+    delaySend=ctx.createGain();delaySend.gain.value=1;
+    delaySend.connect(delay);delay.connect(dlp);dlp.connect(fb);fb.connect(delay);
+    dlp.connect(wet);wet.connect(comp);
+    /* cached noise buffer, dibuat sekali */
+    noiseBuf=ctx.createBuffer(1,ctx.sampleRate*1.2,ctx.sampleRate);
+    const d=noiseBuf.getChannelData(0);
+    for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+    return true;
+  }
+  function resume(){ if(ctx&&ctx.state==='suspended')ctx.resume(); }
+  function env(g,t,peak,attack,decay){
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.linearRampToValueAtTime(peak,t+attack);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+attack+decay);
+  }
+  function osc(type,freq,t,dur){
+    const o=ctx.createOscillator();o.type=type;
+    o.frequency.setValueAtTime(freq,t);
+    o.start(t);o.stop(t+dur+0.05);return o;
+  }
+  function noise(t,dur){
+    const s=ctx.createBufferSource();s.buffer=noiseBuf;
+    s.loop=true;s.start(t,Math.random()*0.6);s.stop(t+dur+0.05);return s;
+  }
+  function filt(type,freq,q){
+    const f=ctx.createBiquadFilter();f.type=type;f.frequency.value=freq;
+    if(q)f.Q.value=q;return f;
+  }
+  function out(node,bus,echo){
+    node.connect(bus||sfxBus);
+    if(echo){const s=ctx.createGain();s.gain.value=echo;node.connect(s);s.connect(delaySend);}
+  }
+
+  /* ---------- 5 instrumen inti ---------- */
+  function kendang(t,vol,bus){
+    const o=osc('sine',145,t,0.22);
+    o.frequency.exponentialRampToValueAtTime(48,t+0.09);
+    const g=ctx.createGain();env(g,t,vol||0.9,0.004,0.2);
+    o.connect(g);out(g,bus);
+    const n=noise(t,0.05),bp=filt('bandpass',950,1.1),ng=ctx.createGain();
+    env(ng,t,(vol||0.9)*0.35,0.002,0.045);
+    n.connect(bp);bp.connect(ng);out(ng,bus);
+  }
+  function marimba(midi,t,vol,bus,echo){
+    const f=mf(midi);
+    const g=ctx.createGain();env(g,t,vol||0.5,0.003,0.42);
+    out(g,bus,echo==null?0.35:echo);
+    const parts=[[1,1],[2,0.42],[2.76,0.16]];
+    for(const[ratio,amp]of parts){
+      const o=osc('sine',f*ratio,t,0.5);
+      const pg=ctx.createGain();pg.gain.value=amp;
+      o.connect(pg);pg.connect(g);
+    }
+  }
+  function bass(midi,t,vol,bus){
+    const o=osc('sawtooth',mf(midi),t,0.34);
+    const lp=filt('lowpass',900,4);
+    lp.frequency.setValueAtTime(900,t);
+    lp.frequency.exponentialRampToValueAtTime(220,t+0.24);
+    const g=ctx.createGain();env(g,t,vol||0.55,0.006,0.3);
+    o.connect(lp);lp.connect(g);out(g,bus);
+    const sub=osc('sine',mf(midi),t,0.34);
+    const sg=ctx.createGain();env(sg,t,(vol||0.55)*0.6,0.006,0.3);
+    sub.connect(sg);out(sg,bus);
+  }
+  function shaker(t,vol,bus){
+    const n=noise(t,0.07),hp=filt('highpass',6500),g=ctx.createGain();
+    env(g,t,vol||0.16,0.008,0.055);
+    n.connect(hp);hp.connect(g);out(g,bus);
+  }
+  function clap(t,vol,bus){
+    for(let k=0;k<3;k++){
+      const tt=t+k*0.018;
+      const n=noise(tt,0.09),bp=filt('bandpass',1400,1.4),g=ctx.createGain();
+      env(g,tt,(vol||0.4)*(k===2?1:0.6),0.002,k===2?0.11:0.04);
+      n.connect(bp);bp.connect(g);out(g,bus,0.12);
+    }
+  }
+  function suling(midi,t,dur,vol,bus){
+    const f=mf(midi);
+    const o=osc('sine',f,t,dur),o2=osc('triangle',f,t,dur);
+    const g=ctx.createGain();
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.linearRampToValueAtTime(vol||0.22,t+0.06);
+    g.gain.setValueAtTime(vol||0.22,t+dur-0.09);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    const lfo=osc('sine',5.5,t,dur),lg=ctx.createGain();
+    lg.gain.value=f*0.006;lfo.connect(lg);lg.connect(o.frequency);lg.connect(o2.frequency);
+    const og=ctx.createGain();og.gain.value=0.75;
+    const og2=ctx.createGain();og2.gain.value=0.3;
+    o.connect(og);og.connect(g);o2.connect(og2);og2.connect(g);
+    out(g,bus,0.55);
+    const n=noise(t,dur),bp=filt('bandpass',2200,2),ng=ctx.createGain();
+    env(ng,t,0.018,0.05,dur-0.05);
+    n.connect(bp);bp.connect(ng);out(ng,bus,0.3);
+  }
+  function bell(midi,t,vol,bus){
+    const f=mf(midi),g=ctx.createGain();env(g,t,vol||0.3,0.002,0.8);
+    out(g,bus,0.5);
+    for(const[ratio,amp]of[[1,1],[2.76,0.5],[5.4,0.2]]){
+      const o=osc('sine',f*ratio,t,0.9);
+      const pg=ctx.createGain();pg.gain.value=amp;o.connect(pg);pg.connect(g);
+    }
+  }
+
+  /* ---------- BGM lookahead scheduler ---------- */
+  const MEL=[ // 16-step melodic pattern per bar, pentatonic indices, -1 rest
+    [4,-1,5,-1,7,-1,5,4,-1,5,-1,4,2,-1,1,-1],
+    [5,-1,7,-1,8,-1,7,5,-1,4,-1,5,4,-1,2,-1],
+    [7,-1,8,-1,9,-1,8,7,-1,7,-1,5,4,-1,5,-1],
+    [8,-1,7,5,7,-1,5,4,5,-1,4,2,1,-1,2,-1],
+  ];
+  function scheduleStep(step,t){
+    const bar=Math.floor(step/16)%4, s=step%16, chord=CHORDS[bar];
+    const dense=mode==='boss';
+    /* bass: root pattern, rapat di boss */
+    if(s%4===0||(dense&&s%2===0&&s%4!==2))bass(chord.root+(s===12?7:0),t,0.5,bgmBus);
+    if(s===14&&mode!=='normal')bass(chord.root+10,t,0.34,bgmBus);
+    /* marimba melody + chord sparkle */
+    const mi=MEL[bar][s];
+    if(mi>=0)marimba(PENTA[mi],t,0.34,bgmBus);
+    if(s===0||s===8)for(const tone of chord.tones)marimba(tone+12,t,0.10,bgmBus);
+    /* shaker ringan selalu */
+    if(s%2===0)shaker(t,s%4===0?0.13:0.08,bgmBus);
+    /* elite ke atas: kendang + clap groove */
+    if(mode!=='normal'){
+      if(s===0||s===7||s===8||s===10)kendang(t,s===0?0.85:0.6,bgmBus);
+      if(s===4||s===12)clap(t,0.34,bgmBus);
+    }
+    /* boss: aksen suling tiap 2 bar */
+    if(mode==='boss'&&bar%2===1&&s===0)
+      suling(PENTA[7+(bar===3?1:0)],t,(60/bpm())*3.4,0.16,bgmBus);
+    /* lethal: shimmer arpeggio tinggi */
+    if(mode==='lethal'&&s%2===1)
+      bell(PENTA[(s*2+bar)%PENTA.length]+12,t,0.10,bgmBus);
+  }
+  function scheduler(){
+    while(nextNoteTime<ctx.currentTime+0.14){
+      scheduleStep(step16,nextNoteTime);
+      nextNoteTime+=(60/bpm())/4;
+      step16++;if(step16%16===0)barCount++;
+    }
+  }
+  function startBGM(){
+    if(schedTimer)return;
+    step16=0;nextNoteTime=ctx.currentTime+0.06;
+    schedTimer=setInterval(scheduler,27);
+  }
+  function stopBGM(){
+    if(schedTimer){clearInterval(schedTimer);schedTimer=null;}
+  }
+
+  /* ---------- 10 SFX berlapis ---------- */
+  const now=()=>ctx.currentTime;
+  const sfx={
+    hover(){
+      if(!ctx)return;const t=now();
+      const n=noise(t,0.03),bp=filt('bandpass',2400,2),g=ctx.createGain();
+      env(g,t,0.10,0.002,0.028);
+      n.connect(bp);bp.connect(g);out(g,sfxBus);
+      marimba(93,t,0.05,sfxBus,0);
+    },
+    cardPlay(height){
+      if(!ctx)return;const t=now();
+      const h=Math.max(1,Math.min(20,height||1));
+      const n=noise(t,0.06),lp=filt('lowpass',1800),g=ctx.createGain();
+      env(g,t,0.5,0.003,0.055);
+      n.connect(lp);lp.connect(g);out(g,sfxBus);
+      const sz=noise(t+0.01,0.16),hp=filt('highpass',5200),sg=ctx.createGain();
+      env(sg,t+0.01,0.12,0.01,0.14);
+      sz.connect(hp);hp.connect(sg);out(sg,sfxBus);
+      const idx=Math.min(PENTA.length-1,Math.floor((h-1)/2));
+      marimba(PENTA[idx]+(h>16?12:0),t+0.02,0.42,sfxBus,0.4);
+    },
+    recipe(){
+      if(!ctx)return;const t=now();
+      [4,5,7,9].forEach((i,k)=>marimba(PENTA[i],t+k*0.07,0.4,sfxBus,0.45));
+      bell(96,t+0.28,0.3,sfxBus);
+      shaker(t+0.28,0.2,sfxBus);
+    },
+    chainStep(stepIndex){
+      if(!ctx)return;const t=now();
+      const i=Math.max(0,stepIndex||0);
+      const midi=PENTA[Math.min(PENTA.length-1,2+i)]+(i>7?12:0);
+      const o=osc('sine',mf(midi)*0.7,t,0.18);
+      o.frequency.exponentialRampToValueAtTime(mf(midi),t+0.05);
+      const g=ctx.createGain();env(g,t,0.5,0.004,0.16);
+      o.connect(g);out(g,sfxBus,0.35);
+      marimba(midi,t,0.3,sfxBus,0.35);
+    },
+    serveImpact(isLethal){
+      if(!ctx)return;const t=now();
+      const n=noise(t,0.34),bp=filt('bandpass',500,1.2),g=ctx.createGain();
+      bp.frequency.setValueAtTime(420,t);
+      bp.frequency.exponentialRampToValueAtTime(3200,t+0.26);
+      g.gain.setValueAtTime(0.0001,t);
+      g.gain.linearRampToValueAtTime(0.55,t+0.2);
+      g.gain.exponentialRampToValueAtTime(0.0001,t+0.34);
+      n.connect(bp);bp.connect(g);out(g,sfxBus,0.2);
+      const hit=t+0.32;
+      const sub=osc('sine',120,hit,0.5);
+      sub.frequency.exponentialRampToValueAtTime(38,hit+0.3);
+      const sg=ctx.createGain();env(sg,hit,1.0,0.004,0.46);
+      sub.connect(sg);out(sg,sfxBus);
+      const cr=noise(hit,0.22),hp=filt('highpass',3400),cg=ctx.createGain();
+      env(cg,hit,0.6,0.002,0.2);
+      cr.connect(hp);hp.connect(cg);out(cg,sfxBus,0.25);
+      for(const m of[57,60,64,69])marimba(m+12,hit,0.34,sfxBus,0.5);
+      kendang(hit,0.9,sfxBus);
+      if(isLethal){
+        [9,10,11].forEach((i,k)=>bell(PENTA[i]+12,hit+0.1+k*0.09,0.32,sfxBus));
+        suling(93,hit+0.12,0.5,0.2,sfxBus);
+      }
+    },
+    kaijuAttack(){
+      if(!ctx)return;const t=now();
+      const o=osc('sawtooth',110,t,0.55);
+      o.frequency.exponentialRampToValueAtTime(52,t+0.45);
+      const lp=filt('lowpass',700,3);
+      lp.frequency.exponentialRampToValueAtTime(240,t+0.45);
+      const g=ctx.createGain();env(g,t,0.65,0.03,0.5);
+      o.connect(lp);lp.connect(g);out(g,sfxBus,0.15);
+      const n=noise(t+0.18,0.2),bp=filt('bandpass',900,1.2),ng=ctx.createGain();
+      bp.frequency.setValueAtTime(700,t+0.18);
+      bp.frequency.exponentialRampToValueAtTime(4200,t+0.34);
+      env(ng,t+0.18,0.5,0.01,0.17);
+      n.connect(bp);bp.connect(ng);out(ng,sfxBus,0.2);
+    },
+    blockClang(){
+      if(!ctx)return;const t=now();
+      const g=ctx.createGain();env(g,t,0.55,0.002,0.5);
+      out(g,sfxBus,0.4);
+      for(const[ratio,amp]of[[1,1],[1.48,0.7],[2.09,0.5],[2.94,0.3]]){
+        const o=osc('sine',620*ratio,t,0.55);
+        const pg=ctx.createGain();pg.gain.value=amp;o.connect(pg);pg.connect(g);
+      }
+      const n=noise(t,0.05),hp=filt('highpass',6000),ng=ctx.createGain();
+      env(ng,t,0.25,0.002,0.045);
+      n.connect(hp);hp.connect(ng);out(ng,sfxBus);
+    },
+    wobbled(){
+      if(!ctx)return;const t=now();
+      const o=osc('triangle',520,t,0.5);
+      o.frequency.exponentialRampToValueAtTime(140,t+0.42);
+      const g=ctx.createGain();env(g,t,0.45,0.01,0.46);
+      o.connect(g);out(g,sfxBus,0.25);
+      for(let k=0;k<7;k++){
+        const tt=t+0.05+k*0.055;
+        const n=noise(tt,0.04),bp=filt('bandpass',2600+k*300,1.6),ng=ctx.createGain();
+        env(ng,tt,0.3,0.002,0.035);
+        n.connect(bp);bp.connect(ng);out(ng,sfxBus);
+      }
+    },
+    koVictory(){
+      if(!ctx)return;const t=now();
+      const sub=osc('sine',100,t,0.6);
+      sub.frequency.exponentialRampToValueAtTime(34,t+0.4);
+      const sg=ctx.createGain();env(sg,t,1.0,0.004,0.55);
+      sub.connect(sg);out(sg,sfxBus);
+      const n=noise(t,0.4),lp=filt('lowpass',2400),ng=ctx.createGain();
+      env(ng,t,0.6,0.003,0.36);
+      n.connect(lp);lp.connect(ng);out(ng,sfxBus,0.3);
+      [7,9,10,11].forEach((i,k)=>{
+        marimba(PENTA[i],t+0.16+k*0.13,0.45,sfxBus,0.55);
+        bell(PENTA[i]+12,t+0.16+k*0.13,0.22,sfxBus);
+      });
+      const ch=noise(t+0.3,1.1),bp=filt('bandpass',1100,0.7),cg=ctx.createGain();
+      cg.gain.setValueAtTime(0.0001,t+0.3);
+      cg.gain.linearRampToValueAtTime(0.20,t+0.65);
+      cg.gain.exponentialRampToValueAtTime(0.0001,t+1.4);
+      ch.connect(bp);bp.connect(cg);out(cg,sfxBus,0.4);
+      clap(t+0.55,0.4,sfxBus);clap(t+0.8,0.4,sfxBus);
+    },
+    market(){
+      if(!ctx)return;const t=now();
+      bell(98,t,0.35,sfxBus);bell(103,t+0.09,0.3,sfxBus);
+      const n=noise(t+0.05,0.4),hp=filt('highpass',5800),g=ctx.createGain();
+      env(g,t+0.05,0.14,0.04,0.34);
+      n.connect(hp);hp.connect(g);out(g,sfxBus,0.3);
+      marimba(88,t+0.16,0.3,sfxBus,0.4);
+    },
+  };
+
+  return {
+    start(){
+      if(!init())return false;
+      resume();started=true;startBGM();return true;
+    },
+    stop(){ stopBGM();started=false; },
+    get started(){return started;},
+    get ctx(){return ctx;},
+    get analyser(){return analyser;},
+    setMode(m){ if(['normal','elite','boss','lethal'].includes(m))mode=m; },
+    getMode(){return mode;},
+    setBgmVolume(v){ bgmVol=v; if(bgmBus)bgmBus.gain.setTargetAtTime(v,ctx.currentTime,0.03); },
+    setSfxVolume(v){ sfxVol=v; if(sfxBus)sfxBus.gain.setTargetAtTime(v,ctx.currentTime,0.03); },
+    setMuted(m){
+      muted=m;
+      if(master)master.gain.setTargetAtTime(m?0:0.9,ctx.currentTime,0.03);
+    },
+    get muted(){return muted;},
+    sfx,
+  };
+})();
+
+/* ---------- panel uji ---------- */
+const $=id=>document.getElementById(id);
+const SFX_BUTTONS=[
+  ['hover','hover'],['cardPlay(4)','cardPlay(4)'],['cardPlay(12)','cardPlay(12)'],
+  ['cardPlay(20)','cardPlay(20)'],['recipe','recipe'],['chainStep(3)','chainStep(3)'],
+  ['serveImpact(false)','serveImpact'],['serveImpact(true)','serveImpact LETHAL'],
+  ['kaijuAttack','kaijuAttack'],['blockClang','blockClang'],['wobbled','wobbled'],
+  ['koVictory','koVictory'],['market','market'],
+];
+for(const[call,label]of SFX_BUTTONS){
+  const b=document.createElement('button');b.textContent=label;
+  b.onclick=()=>{AudioEngine.start();eval('AudioEngine.sfx.'+call+'()');};
+  $('sfxGrid').appendChild(b);
+}
+$('btnStart').onclick=()=>{
+  AudioEngine.start();
+  $('btnStart').textContent='AUDIO ON — BGM JALAN';
+  $('btnStart').classList.add('on');
+};
+$('btnMute').onclick=()=>{
+  AudioEngine.setMuted(!AudioEngine.muted);
+  $('btnMute').textContent=AudioEngine.muted?'UNMUTE':'MUTE';
+  $('btnMute').classList.toggle('on',AudioEngine.muted);
+};
+$('volBgm').oninput=e=>AudioEngine.setBgmVolume(e.target.value/100);
+$('volSfx').oninput=e=>AudioEngine.setSfxVolume(e.target.value/100);
+document.querySelectorAll('#modes button').forEach(b=>b.onclick=()=>{
+  AudioEngine.start();AudioEngine.setMode(b.dataset.mode);
+  document.querySelectorAll('#modes button').forEach(x=>x.classList.toggle('on',x===b));
+});
+$('btnChain').onclick=()=>{
+  AudioEngine.start();
+  for(let i=0;i<6;i++)setTimeout(()=>AudioEngine.sfx.chainStep(i),i*150);
+};
+$('btnServe').onclick=()=>{
+  AudioEngine.start();
+  const seq=[
+    [0,()=>AudioEngine.sfx.cardPlay(3)],
+    [260,()=>AudioEngine.sfx.cardPlay(7)],
+    [520,()=>AudioEngine.sfx.cardPlay(12)],
+    [780,()=>AudioEngine.sfx.cardPlay(18)],
+    [1080,()=>AudioEngine.sfx.recipe()],
+    [1450,()=>AudioEngine.sfx.chainStep(0)],
+    [1600,()=>AudioEngine.sfx.chainStep(1)],
+    [1750,()=>AudioEngine.sfx.chainStep(2)],
+    [1900,()=>AudioEngine.sfx.chainStep(3)],
+    [2050,()=>AudioEngine.sfx.chainStep(4)],
+    [2300,()=>AudioEngine.sfx.serveImpact(true)],
+    [3300,()=>AudioEngine.sfx.koVictory()],
+  ];
+  for(const[ms,fn]of seq)setTimeout(fn,ms);
+};
+/* visualizer + peak */
+const viz=$('viz').getContext('2d');
+let peakDb=-Infinity;
+function drawViz(){
+  requestAnimationFrame(drawViz);
+  viz.fillStyle='#120b22';viz.fillRect(0,0,920,150);
+  const an=AudioEngine.analyser;
+  if(!an){
+    viz.fillStyle='#cbb8e8';viz.font='700 17px Arial';viz.textAlign='center';
+    viz.fillText('Klik START AUDIO untuk melihat waveform',460,78);
+    return;
+  }
+  const wave=new Float32Array(an.fftSize);
+  an.getFloatTimeDomainData(wave);
+  let peak=0;
+  for(const v of wave)peak=Math.max(peak,Math.abs(v));
+  if(peak>0)peakDb=Math.max(peakDb,20*Math.log10(peak));
+  $('peak').textContent='PEAK '+(peakDb===-Infinity?'-inf':peakDb.toFixed(1))+' dB'+(peakDb>-0.5?' CLIP!':' aman');
+  $('peak').style.color=peakDb>-0.5?'#ff5a36':'#7be382';
+  const freq=new Uint8Array(an.frequencyBinCount);
+  an.getByteFrequencyData(freq);
+  const bars=56,bw=920/bars;
+  for(let i=0;i<bars;i++){
+    const v=freq[Math.floor(Math.pow(i/bars,1.6)*freq.length*0.72)]/255;
+    viz.fillStyle='hsl('+(38+v*40)+',95%,'+(45+v*22)+'%)';
+    viz.fillRect(i*bw+2,150-v*128,bw-4,v*128);
+  }
+  viz.strokeStyle='rgba(255,243,214,.92)';viz.lineWidth=2;viz.beginPath();
+  for(let i=0;i<wave.length;i+=8){
+    const x=i/wave.length*920,y=75+wave[i]*64;
+    i?viz.lineTo(x,y):viz.moveTo(x,y);
+  }
+  viz.stroke();
+}
+drawViz();
+/* autotest headless: ?autotest=1 menjalankan semua method, hasil di title */
+if(new URLSearchParams(location.search).get('autotest')){
+  try{
+    const ok=AudioEngine.start();
+    for(const m of['normal','elite','boss','lethal'])AudioEngine.setMode(m);
+    AudioEngine.setMode('normal');
+    AudioEngine.sfx.hover();AudioEngine.sfx.cardPlay(1);AudioEngine.sfx.cardPlay(20);
+    AudioEngine.sfx.recipe();AudioEngine.sfx.chainStep(0);AudioEngine.sfx.chainStep(9);
+    AudioEngine.sfx.serveImpact(false);AudioEngine.sfx.serveImpact(true);
+    AudioEngine.sfx.kaijuAttack();AudioEngine.sfx.blockClang();AudioEngine.sfx.wobbled();
+    AudioEngine.sfx.koVictory();AudioEngine.sfx.market();
+    AudioEngine.setBgmVolume(0.5);AudioEngine.setSfxVolume(0.5);
+    AudioEngine.setMuted(true);AudioEngine.setMuted(false);
+    document.title='AUTOTEST_OK start='+ok+' ctx='+(AudioEngine.ctx&&AudioEngine.ctx.state);
+    document.body.dataset.autotest='ok';
+  }catch(err){
+    document.title='AUTOTEST_FAIL '+err.message;
+    document.body.dataset.autotest='fail:'+err.message;
+  }
+}
+</script></body></html>
